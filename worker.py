@@ -900,7 +900,12 @@ async def _run_ffmpeg_exec(cmd, input_path, output_path, total_duration, task_id
             process.terminate()
             drain_task.cancel()
             raise asyncio.CancelledError("Operation cancelled.")
-        line = await process.stdout.readline()
+        try:
+            line = await asyncio.wait_for(process.stdout.readline(), timeout=120)
+        except asyncio.TimeoutError:
+            process.terminate()
+            drain_task.cancel()
+            raise RuntimeError("FFmpeg process stalled / stopped sending progress for 120 seconds.")
         if not line: break
         line = line.decode("utf-8").strip()
 
@@ -989,7 +994,9 @@ async def run_ffmpeg_operation(cmd, input_path, output_path, total_duration, tas
             try: os.remove(output_path)
             except Exception: pass
             
-        action_cpu = action_name.replace("(GPU)", "(CPU)") if "(GPU)" in action_name else action_name + " (CPU)"
+        action_cpu = re.sub(r'\(GPU[^)]*\)', '(CPU)', action_name)
+        if "(CPU)" not in action_cpu:
+            action_cpu += " (CPU)"
         ok_cpu, err_cpu = await _run_ffmpeg_exec(cpu_cmd, input_path, output_path, total_duration, task_id, action_cpu, filename, cwd=cwd)
         if ok_cpu:
             return os.path.exists(output_path)
@@ -1010,58 +1017,58 @@ async def encode_video(input_path, output_path, resolution, total_duration, task
     if hevc_10bit:
         if has_gpu:
             attempts.append((
-                ["-c:v", "hevc_nvenc", "-profile:v", "main10", "-pix_fmt", "p010le", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", cq],
-                f"⚙️ Encoding {res_display} HEVC 10b (GPU p5)"
-            ))
-            attempts.append((
-                ["-c:v", "hevc_nvenc", "-profile:v", "main10", "-pix_fmt", "p010le", "-preset", "medium", "-rc", "vbr", "-cq", cq],
+                ["-hwaccel", "cuda"],
+                ["-c:v", "hevc_nvenc", "-profile:v", "main10", "-pix_fmt", "p010le", "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", cq],
                 f"⚙️ Encoding {res_display} HEVC 10b (GPU)"
             ))
             attempts.append((
-                ["-c:v", "hevc_nvenc", "-profile:v", "main10", "-pix_fmt", "p010le", "-cq", cq],
+                [],
+                ["-c:v", "hevc_nvenc", "-profile:v", "main10", "-pix_fmt", "p010le", "-preset", "medium", "-rc", "vbr", "-cq", cq],
                 f"⚙️ Encoding {res_display} HEVC 10b (GPU safe)"
             ))
         attempts.append((
+            [],
             ["-c:v", "libx265", "-preset", "fast", "-crf", crf, "-pix_fmt", "yuv420p10le", "-x265-params", "fast-intra=0:strong-intra-smoothing=0"],
             f"⚙️ Encoding {res_display} HEVC 10b (CPU)"
         ))
     else:
         if has_gpu:
             attempts.append((
-                ["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", cq, "-pix_fmt", "yuv420p"],
-                f"⚙️ Encoding {res_display} (GPU p5)"
-            ))
-            attempts.append((
-                ["-c:v", "h264_nvenc", "-preset", "medium", "-rc", "vbr", "-cq", cq, "-pix_fmt", "yuv420p"],
+                ["-hwaccel", "cuda"],
+                ["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", cq, "-pix_fmt", "yuv420p"],
                 f"⚙️ Encoding {res_display} (GPU)"
             ))
+            attempts.append((
+                [],
+                ["-c:v", "h264_nvenc", "-preset", "medium", "-rc", "vbr", "-cq", cq, "-pix_fmt", "yuv420p"],
+                f"⚙️ Encoding {res_display} (GPU safe)"
+            ))
         attempts.append((
+            [],
             ["-c:v", "libx264", "-preset", "veryfast", "-crf", crf, "-pix_fmt", "yuv420p"],
             f"⚙️ Encoding {res_display} (CPU)"
         ))
 
+    sub_args = ["-c:a", "copy", "-sn", "-map", "0:v:0", "-map", "0:a?", "-map_chapters", "0"]
+
     last_err = None
-    for vcodec, action in attempts:
-        for sub_args in [
-            ["-c:a", "copy", "-c:s", "copy", "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map_chapters", "0"],
-            ["-c:a", "copy", "-sn", "-map", "0:v:0", "-map", "0:a?", "-map_chapters", "0"]
-        ]:
-            cmd = [
-                "ffmpeg", "-hide_banner", "-y", "-avoid_negative_ts", "make_zero", "-i", input_path,
-                "-vf", scale, *vcodec, *sub_args,
-                "-progress", "pipe:1", "-nostats", "-loglevel", "error", output_path
-            ]
-            if os.path.exists(output_path):
-                try: os.remove(output_path)
-                except Exception: pass
-            try:
-                ok = await run_ffmpeg_operation(cmd, input_path, output_path, total_duration, task_id, action, filename)
-                if ok and os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
-                    await restore_mkv_attachments_and_chapters(input_path, output_path)
-                    return True
-            except Exception as e:
-                last_err = e
-                logger.warning(f"Encode attempt {action} with sub={'-sn' if '-sn' in sub_args else 'copy'} failed: {e}")
+    for hw_args, vcodec, action in attempts:
+        cmd = [
+            "ffmpeg", "-hide_banner", "-y", *hw_args, "-avoid_negative_ts", "make_zero", "-i", input_path,
+            "-vf", scale, *vcodec, *sub_args,
+            "-progress", "pipe:1", "-nostats", "-loglevel", "error", output_path
+        ]
+        if os.path.exists(output_path):
+            try: os.remove(output_path)
+            except Exception: pass
+        try:
+            ok = await run_ffmpeg_operation(cmd, input_path, output_path, total_duration, task_id, action, filename)
+            if ok and os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
+                await restore_mkv_attachments_and_chapters(input_path, output_path)
+                return True
+        except Exception as e:
+            last_err = e
+            logger.warning(f"Encode attempt {action} failed: {e}")
 
     if last_err:
         raise last_err
