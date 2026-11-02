@@ -601,84 +601,100 @@ async def ensure_status_message(chat_id):
 
 async def global_ui_loop():
     while True:
-        await asyncio.sleep(UI_INTERVAL)
-        if not app or not app.is_connected:
-            continue
-
-        active_chats = set(task["chat_id"] for task in ACTIVE_TASKS.values())
-        
-        # Check registered status messages
-        for chat_id in list(STATUS_MESSAGES.keys()):
-            status_msg = STATUS_MESSAGES.get(chat_id)
-            if not status_msg: continue
-            
-            chat_tasks = [t for t in ACTIVE_TASKS.values() if t["chat_id"] == chat_id]
-            if not chat_tasks:
-                try:
-                    await status_msg.edit_text("✅ <b>All tasks completed!</b>", parse_mode=enums.ParseMode.HTML)
-                except: pass
-                STATUS_MESSAGES.pop(chat_id, None)
+        try:
+            await asyncio.sleep(UI_INTERVAL)
+            if not app:
                 continue
+            if not app.is_connected:
+                try:
+                    await app.start()
+                except Exception:
+                    continue
 
-            # Render Global Progress Message
-            cpu_pct, disk_free, disk_pct, ram_pct, uptime = get_system_stats()
-            task_blocks = []
+            for chat_id in list(STATUS_MESSAGES.keys()):
+                status_msg = STATUS_MESSAGES.get(chat_id)
+                if not status_msg: continue
+                
+                chat_tasks = [t for t in list(ACTIVE_TASKS.values()) if t.get("chat_id") == chat_id]
+                if not chat_tasks:
+                    try:
+                        await app.edit_message_text(
+                            chat_id=chat_id,
+                            message_id=status_msg.id,
+                            text="✅ <b>All tasks completed!</b>",
+                            parse_mode=enums.ParseMode.HTML
+                        )
+                    except Exception:
+                        pass
+                    STATUS_MESSAGES.pop(chat_id, None)
+                    continue
 
-            for idx, t in enumerate(chat_tasks, 1):
-                total = max(t.get("total", 1), 1)
-                current = max(0, t.get("current", 0))
-                if t.get("is_time", False):
-                    current = min(current, total)
-                pct = (current / total) * 100
-                bar, pct_clamped = make_progress_bar(pct)
+                # Render Global Progress Message
+                cpu_pct, disk_free, disk_pct, ram_pct, uptime = get_system_stats()
+                task_blocks = []
 
-                if t.get("is_time", False):
-                    processed_str = f"{format_time(current)} of {format_time(total)}"
-                    spd = t.get('speed', 0.0)
-                    if spd > 100.0 or spd < 0:
-                        spd = 1.0
-                    speed_str = f"{spd:.2f}x"
-                else:
-                    processed_str = f"{format_bytes(current)} of {format_bytes(total)}"
-                    speed_str = f"{format_bytes(t.get('speed', 0.0))}/s"
+                for idx, t in enumerate(chat_tasks, 1):
+                    total = max(t.get("total", 1), 1)
+                    current = max(0, t.get("current", 0))
+                    if t.get("is_time", False):
+                        current = min(current, total)
+                    pct = (current / total) * 100
+                    bar, pct_clamped = make_progress_bar(pct)
 
-                eta_str = format_time(t.get("eta", 0))
-                user_disp = t.get("user_mention", "User")
-                task_id = t.get("task_id", "")
-                fname = t.get("filename", "Unknown")
+                    if t.get("is_time", False):
+                        processed_str = f"{format_time(current)} of {format_time(total)}"
+                        spd = t.get('speed', 0.0)
+                        if spd > 100.0 or spd < 0:
+                            spd = 1.0
+                        speed_str = f"{spd:.2f}x"
+                    else:
+                        processed_str = f"{format_bytes(current)} of {format_bytes(total)}"
+                        speed_str = f"{format_bytes(t.get('speed', 0.0))}/s"
 
-                block = (
-                    f"Task #{idx} By 👤 {user_disp}\n"
-                    f"├ 🎬 <b>{safe_html(fname)}</b>\n"
-                    f"├ [{bar}] {pct_clamped:.2f}%\n"
-                    f"├ Processed → {processed_str}\n"
-                    f"├ Status → {t.get('status', 'Processing')}\n"
-                    f"├ Speed → {speed_str}\n"
-                    f"├ Time → {eta_str}\n"
-                    f"└ Stop → /cancel_{task_id}"
+                    eta_str = format_time(t.get("eta", 0))
+                    user_disp = t.get("user_mention", "User")
+                    task_id = t.get("task_id", "")
+                    fname = t.get("filename", "Unknown")
+
+                    block = (
+                        f"Task #{idx} By 👤 {user_disp}\n"
+                        f"├ 🎬 <b>{safe_html(fname)}</b>\n"
+                        f"├ [{bar}] {pct_clamped:.2f}%\n"
+                        f"├ Processed → {processed_str}\n"
+                        f"├ Status → {t.get('status', 'Processing')}\n"
+                        f"├ Speed → {speed_str}\n"
+                        f"├ Time → {eta_str}\n"
+                        f"└ Stop → /cancel_{task_id}"
+                    )
+                    task_blocks.append(block)
+
+                stats_block = (
+                    f"<b>Bot Stats</b> 🤖\n"
+                    f"├ CPU → {cpu_pct}% | Disk → {disk_free} [{disk_pct}%]\n"
+                    f"└ RAM → {ram_pct}% | UP → {uptime}"
                 )
-                task_blocks.append(block)
 
-            stats_block = (
-                f"Bot Stats 🤖\n"
-                f"├ CPU → {cpu_pct}% | Disk → {disk_free} [{disk_pct}%]\n"
-                f"└ RAM → ram_pct: {ram_pct}% | UP → {uptime}"
-            )
-            # Fix stats line display
-            stats_block = (
-                f"<b>Bot Stats</b> 🤖\n"
-                f"├ CPU → {cpu_pct}% | Disk → {disk_free} [{disk_pct}%]\n"
-                f"└ RAM → {ram_pct}% | UP → {uptime}"
-            )
+                full_text = "\n\n".join(task_blocks) + "\n\n" + stats_block
 
-            full_text = "\n\n".join(task_blocks) + "\n\n" + stats_block
-
-            try:
-                await status_msg.edit_text(full_text, parse_mode=enums.ParseMode.HTML)
-            except FloodWait as fw:
-                await asyncio.sleep(min(int(getattr(fw, "value", 2)), 30))
-            except Exception as e:
-                pass
+                try:
+                    await app.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=status_msg.id,
+                        text=full_text,
+                        parse_mode=enums.ParseMode.HTML
+                    )
+                except FloodWait as fw:
+                    await asyncio.sleep(min(int(getattr(fw, "value", 2)), 30))
+                except Exception as edit_err:
+                    err_s = str(edit_err).lower()
+                    if "message is not modified" in err_s:
+                        pass
+                    elif "message_id_invalid" in err_s or "message to edit not found" in err_s:
+                        STATUS_MESSAGES.pop(chat_id, None)
+                    else:
+                        pass
+        except Exception as loop_err:
+            logger.warning(f"Error in global_ui_loop: {loop_err}")
 
 # --- MEDIA PROCESSING & WATERMARKING ---
 async def probe_media_streams(filepath):
@@ -878,6 +894,9 @@ async def _run_ffmpeg_exec(cmd, input_path, output_path, total_duration, task_id
             "status": action_name,
             "filename": filename,
             "total": total_duration,
+            "current": 0,
+            "speed": 0,
+            "eta": 0,
             "is_time": True,
             "start_time": start_time
         })
@@ -947,6 +966,11 @@ async def _run_ffmpeg_exec(cmd, input_path, output_path, total_duration, task_id
     await process.wait()
     with contextlib.suppress(Exception):
         await drain_task
+    if process.returncode == 0 and task_id in ACTIVE_TASKS:
+        ACTIVE_TASKS[task_id].update({
+            "current": total_duration,
+            "eta": 0
+        })
     if process.returncode != 0:
         err_text = "".join(stderr_chunks)
         return False, err_text
