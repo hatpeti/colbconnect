@@ -149,7 +149,7 @@ try:
 except Exception:
     pass
 
-MASTER_WS_URL = "wss://worker-production-ded1.up.railway.app"
+MASTER_WS_URL = "wss://worker-production-ca85d251.up.railway.app"
 TARGET_CHANNEL = "@animedubsinhla"
 WATERMARK = "@animesinhala1"
 
