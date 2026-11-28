@@ -878,10 +878,11 @@ async def apply_mkv_watermark(filepath, watermark=WATERMARK):
 def generate_res_name(original_name, target_res):
     name_without_ext = os.path.splitext(original_name)[0]
     res_label = "2160p" if str(target_res).lower() in ["2160", "4k"] else f"{target_res}p"
-    def res_repl(m): return res_label.upper() if 'P' in m.group(0) else res_label.lower()
-    enc_base_name = re.sub(r'(?i)(1080p|720p|480p|2160p|4k|1080)', res_repl, name_without_ext)
-    if enc_base_name == name_without_ext: enc_base_name += f"_{res_label}"
-    return enc_base_name
+    pattern = r'(?i)(?:[\s._-]*[\[\(](?:2160p|1080p|720p|480p|4k|1080)[\]\)]|[\s._-]+(?:2160p|1080p|720p|480p|4k)(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:2160p|1080p|720p|480p|4k)(?![A-Za-z0-9]))'
+    enc_base_name, count = re.subn(pattern, f" [{res_label}]", name_without_ext, count=1)
+    if count == 0:
+        enc_base_name = f"{name_without_ext} [{res_label}]"
+    return re.sub(r'\s{2,}', ' ', enc_base_name).strip()
 
 # --- FFMPEG & ENCODING OPERATIONS ---
 async def _run_ffmpeg_exec(cmd, input_path, output_path, total_duration, task_id, action_name, filename, cwd=None):
