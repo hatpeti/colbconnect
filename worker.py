@@ -1,7 +1,7 @@
 import asyncio
+import base64
 import os
 import sys
-import websockets
 import json
 import random
 import re
@@ -102,7 +102,7 @@ def install_everything():
     print("      ✅ FFmpeg + MKVToolNix + Sinhala Fonts + Aria2 සූදානම්", flush=True)
 
     print("\n[3/4] 🐍 Python Libraries Install වෙනවා ...", flush=True)
-    for pkg in ("wzgram", "websockets", "nest_asyncio", "aria2p", "fonttools", "tgcrypto"):
+    for pkg in ("wzgram", "nest_asyncio", "aria2p", "fonttools", "tgcrypto"):
         try:
             __import__(pkg)
             print(f"      ✅ {pkg} OK", flush=True)
@@ -129,7 +129,7 @@ if os.path.isdir("/content") or "COLAB_GPU" in os.environ or os.environ.get("RUN
 import nest_asyncio
 import aria2p
 
-from wzgram import Client, filters, enums, raw
+from wzgram import Client, filters, enums, raw, idle
 from wzgram.handlers import MessageHandler, CallbackQueryHandler
 from wzgram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from wzgram.errors import FloodWait, RPCError
@@ -149,7 +149,6 @@ try:
 except Exception:
     pass
 
-MASTER_WS_URL = "wss://worker-production-ca85d251.up.railway.app"
 TARGET_CHANNEL = "@animedubsinhla"
 WATERMARK = "@animesinhala1"
 
@@ -2662,78 +2661,105 @@ async def start_cmd(client, message):
         parse_mode=enums.ParseMode.HTML
     )
 
-# --- START WEBSOCKET LOOP ---
-async def heartbeat_loop(websocket):
+# --- LOAD CREDENTIALS FROM COLAB / ENV (NO RAILWAY, NO HARDCODED SECRETS) ---
+def load_credentials():
+    data = {}
+    raw_cfg = os.environ.pop("BOT_CONFIG", "").strip()
+    if raw_cfg:
+        try:
+            decoded = base64.b64decode(raw_cfg).decode("utf-8")
+            data = json.loads(decoded)
+        except Exception as e:
+            raise RuntimeError(f"Invalid BOT_CONFIG base64/JSON: {e}")
+
+    def _get(key, *aliases):
+        for k in (key, *aliases):
+            val = data.get(k)
+            if val is not None and str(val).strip() != "":
+                return str(val).strip()
+            env_val = os.environ.pop(k, None)
+            if env_val is not None and str(env_val).strip() != "":
+                return str(env_val).strip()
+        try:
+            from google.colab import userdata
+            for k in (key, *aliases):
+                u_val = userdata.get(k)
+                if u_val is not None and str(u_val).strip() != "":
+                    return str(u_val).strip()
+        except Exception:
+            pass
+        return ""
+
+    api_id_str = _get("API_ID")
+    api_hash = _get("API_HASH")
+    bot_token = _get("BOT_TOKEN")
+    premium_session = _get("PREMIUM_SESSION", "SESSION_STRING")
+
+    missing = [name for name, val in [("API_ID", api_id_str), ("API_HASH", api_hash), ("BOT_TOKEN", bot_token)] if not val]
+    if missing:
+        raise RuntimeError(f"Missing required credentials: {', '.join(missing)}. Pass them via Colab os.environ or BOT_CONFIG.")
+
     try:
-        while True:
-            await asyncio.sleep(10)
-            await websocket.send("ping")
-            await websocket.recv()
-    except websockets.exceptions.ConnectionClosed:
-        logger.warning("Master server disconnected!")
+        api_id = int(api_id_str)
+    except ValueError:
+        raise RuntimeError("API_ID must be an integer.")
+
+    return api_id, api_hash, bot_token, premium_session
 
 async def main():
     global app, user_app, upload_client, aria2_api
-    
-    key = str(random.randint(100000, 999999))
+
     print("\n" + "=" * 65, flush=True)
-    print("🚀 COLAB WORKER v4.0 [Sinhala Subtitle & 4K Engine ACTIVE] 🚀", flush=True)
-    print(f"🔑 YOUR CONNECTION KEY IS: {key}", flush=True)
+    print("🚀 COLAB WORKER v4.0 [Direct Colab Mode — No Railway] 🚀", flush=True)
     print("=" * 65 + "\n", flush=True)
-    
+
+    try:
+        api_id, api_hash, bot_token, premium_session = load_credentials()
+    except Exception as ce:
+        logger.error(f"❌ Credential error: {ce}")
+        return
+
     aria2_api = aria2p.API(aria2p.Client(host="http://localhost", port=6800, secret=""))
     subprocess.Popen(["aria2c", "--enable-rpc=true", "--rpc-listen-all=false", "--rpc-listen-port=6800", "--daemon=true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    
+
     try:
         setup_sinhala_fonts()
     except Exception as fe:
         logger.warning(f"Font setup error: {fe}")
-    
-    print(f"📡 Connecting to Master Server ({MASTER_WS_URL})...", flush=True)
+
     try:
-        async with websockets.connect(MASTER_WS_URL) as ws:
-            await ws.send(key)
-            print(f"✅ Key {key} sent to Master! Now send /connect {key} in your Telegram bot.", flush=True)
-            response = await ws.recv()
-            data = json.loads(response)
-            
-            if data.get("status") != "AUTHORIZED": return
-            
-            api_id, api_hash, bot_token = data.get("API_ID"), data.get("API_HASH"), data.get("BOT_TOKEN")
-            premium_session = data.get("PREMIUM_SESSION")
-            app = Client("colab_worker", api_id=api_id, api_hash=api_hash, bot_token=bot_token, in_memory=True)
-            if premium_session:
-                try:
-                    user_app = Client("colab_user", api_id=api_id, api_hash=api_hash, session_string=premium_session, in_memory=True, no_updates=True)
-                    await user_app.start()
-                    upload_client = user_app
-                    logger.info("✅ Premium User Session started successfully (4GB Uploads Enabled)!")
-                except Exception as pe:
-                    logger.warning(f"Could not start Premium User Session: {pe}")
-                    upload_client = app
-            else:
+        app = Client("colab_worker", api_id=api_id, api_hash=api_hash, bot_token=bot_token, in_memory=True)
+        if premium_session:
+            try:
+                user_app = Client("colab_user", api_id=api_id, api_hash=api_hash, session_string=premium_session, in_memory=True, no_updates=True)
+                await user_app.start()
+                upload_client = user_app
+                logger.info("✅ Premium User Session started successfully (4GB Uploads Enabled)!")
+            except Exception as pe:
+                logger.warning(f"Could not start Premium User Session: {pe}")
                 upload_client = app
-            
-            # Register Handlers: reply_handler must be FIRST so it captures wizard responses!
-            app.add_handler(MessageHandler(reply_handler, filters.reply))
-            app.add_handler(MessageHandler(start_cmd, filters.command("start")))
-            app.add_handler(MessageHandler(help_cmd, filters.command("help")))
-            app.add_handler(MessageHandler(panel_cmd, filters.command(["panel", "encode"])))
-            app.add_handler(MessageHandler(handle_leech, filters.command("leech")))
-            app.add_handler(MessageHandler(handle_url, filters.command("url")))
-            app.add_handler(MessageHandler(cancel_cmd, filters.regex(r"^/cancel")))
-            app.add_handler(MessageHandler(handle_telegram_file, (filters.document | filters.video)))
-            app.add_handler(MessageHandler(save_thumbnail, filters.photo))
-            app.add_handler(CallbackQueryHandler(cb_handler))
-            
-            asyncio.create_task(heartbeat_loop(ws))
-            asyncio.create_task(global_ui_loop())
-            await app.start()
-            logger.info("✅ Colab Worker 4.0 is ONLINE with Global Progress UI & Sinhala Subtitle Engine!")
-            await ws.wait_closed()
-            
+        else:
+            upload_client = app
+
+        # Register Handlers: reply_handler must be FIRST so it captures wizard responses!
+        app.add_handler(MessageHandler(reply_handler, filters.reply))
+        app.add_handler(MessageHandler(start_cmd, filters.command("start")))
+        app.add_handler(MessageHandler(help_cmd, filters.command("help")))
+        app.add_handler(MessageHandler(panel_cmd, filters.command(["panel", "encode"])))
+        app.add_handler(MessageHandler(handle_leech, filters.command("leech")))
+        app.add_handler(MessageHandler(handle_url, filters.command("url")))
+        app.add_handler(MessageHandler(cancel_cmd, filters.regex(r"^/cancel")))
+        app.add_handler(MessageHandler(handle_telegram_file, (filters.document | filters.video)))
+        app.add_handler(MessageHandler(save_thumbnail, filters.photo))
+        app.add_handler(CallbackQueryHandler(cb_handler))
+
+        asyncio.create_task(global_ui_loop())
+        await app.start()
+        logger.info("✅ Colab Worker 4.0 is ONLINE (Direct Mode, Zero Railway)!")
+        await idle()
+
     except Exception as e:
-        logger.error(f"Failed to connect: {e}")
+        logger.error(f"Worker error: {e}")
     finally:
         if user_app and user_app.is_connected: await user_app.stop()
         if app and app.is_connected: await app.stop()
