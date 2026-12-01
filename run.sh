@@ -8,7 +8,7 @@ if [ -z "$PASS" ]; then
     exit 1
 fi
 
-ENC_BLOB="F/fgezsWCgk76gY7sZrzWEWxizwQzRcYrieOzypY8sF34F/C3KBppzxOKbhs8rXFJ6JJVzSHqEEDJoJgZvlCPnbsmNH8jez8IAK4/Mtxh7BMm/peWouv4R0ehGFo4npdY9iWNraoSNaFROYz8oOT+GcITDYHZz2hyi+zqdlTK5TuJfUMLOlCmOv0AcjDwOB3Da2N5W8k/k9FgYU8jFk+zYChv7/UjPMHU0Rpymlk+IPyhl0herSXFScrGUxuLVxAs8j3eCkOMGoY3TH9wM2qrt5Xb3pWH27eMwjCULUaqN9rmS97fnbNSfH+ZkJVxs8O/mcxUCgiWYi8PofXiY596oBh25AH+Q3V22xfyr04KJkmq9t2jQwmtqOqyFuZ3cZYQX+W+dwsu/fiZ4UK5gwteReGf25pInqwI8aoNRR03WkCF622xJfhMdBDL4r6wvMkWnN1vHsYr9TgFSYYASH1H6amnq45tn1slFr8zwKsSJEcjPgR7WZQzP0fnCh3Wv1wqtEvsw5zq8/2+Zt464nKIKECQavlKYQiwpphYCG6TyxlrgsRyxAMyqp568Cluq5p+eGx6cPChNQFqZHe7FdP3W+utdgryvOcOgzyEjmiBkarjD9EK3gwnlNEo180xk2UaexRcpVSnLRotYjtwnRGP3e5ulmUKqHRlTo8pGbspXKlEdaa8zeOaOpk6+nl2X6v+DF1qpaj69r1wtGgTVjZbc2L/RLafJ8t3w7VGwKOeMPk7Y5tuzoHMYAv3let2hteFdiv0VEUCg1ffOLrCSensr/V3lHnrEpzg3srhMpX/FSwl2YcumvSOXvgVb36HMMh99Ah4ocHGA=="
+ENC_BLOB="ESE4wQAn5kSQZDzM5Dy5j4tW/CwR2zKjr27ZEHNNVQJ358MfywQCuKeDQ7r4ecyiVnwI9XkZNRFdS6mqqfrOW2ngG6LP1ei08JJXDGuWQfviVU5xE+w8cmX4PeUExK8PQchZ+TRT5N5QArvtjcMncWEbYk+xHaAN+42FUIyVKR7/DfsLXqEZGkOd1EhUgyKEHefPfEwEV4H+XDuN433t5p/EcAbaywHTURNq0DGo5JGWE71gCEvyjQGnFA9n9pSEV7HKCuTdtHWr6ntwmNcYNK6nozZ30C8nQKc//nsZF09lwozpBKHzogdMupCZoFfFOyCM2nsXqzjQhFB2Vid2TxqKzbahvUoaz9c9Ueg2XDJOqptABm74swTLyV7Wj8JgPM20sah9KLbYvq9FVjrJoFk8y3VwILZdyIFxKHU73PNXTXrqPPOdUTAvZzWn3hhRs51HW8VgH/tYoNpjvnf1TGph19dAqT6enSbAcWeZphGIyRWDFb7VudeWFZq5A5auLM55QKW1Lb2APfhFy7B2p+W5Nm323wgxNnpIfaix9OnHcsGaVzTD0RFU9SOJLYZ6qxtVHTR1LRZ6RcrbGG9meDCnPrYzhBlAxcr3C6prv7KykCqeRfTYyzyNOZT7H4gosYZy+7hPFfdIz/qyuSSST55xS3XARzFHR+77a8AetWqjgQBEO7oaDxefhLwIXtYa4xAqzMHk/FRu7Q+uRffGxc3Jj+kWF2tIwmuQVtQUotKip8t3V58R3m/Zq01611gJvXzATGentcuw8KVU7/b9VBCZPmGep018ue5wM8aryaRImDzSjDUjeB6hXHYqCYICpjJS3zaaSg=="
 
 # Ensure cryptography is available for AES-256-GCM decryption
 python3 -c "import cryptography" 2>/dev/null || pip install -q cryptography
@@ -31,6 +31,10 @@ PYEOF
 ) || { echo "❌ Invalid password! Access denied."; exit 1; }
 unset PASS ENC_BLOB
 echo "✅ Authorized! Starting setup..."
+
+# Stop any leftover worker.py in this Colab runtime to prevent duplicate messages / AUTH_KEY_DUPLICATED
+pkill -f "python.*worker\.py" 2>/dev/null || true
+sleep 1
 
 # 1. FFmpeg 7 (Ultra-fast NVENC + Subtitle Rendering)
 if ! ffmpeg -version 2>/dev/null | head -n1 | grep -qE "version (7|8|n7|n8)"; then
