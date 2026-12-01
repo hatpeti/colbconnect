@@ -157,6 +157,13 @@ user_app = None
 upload_client = None
 aria2_api = None
 
+# 4GB Premium Session state (kept in memory for auto-reconnect)
+_saved_api_id = None
+_saved_api_hash = None
+_saved_premium_session = ""
+user_app_is_premium = False
+user_app_status = "Not configured"
+
 DOWNLOAD_MAX_RETRIES = 8
 UPLOAD_MAX_RETRIES = 5
 
@@ -167,6 +174,8 @@ PART_SIZE = 512 * 1024
 UPLOAD_WORKERS = 8
 PART_RETRIES = 8
 UI_INTERVAL = 3.0
+TWO_GB_LIMIT = 1995 * 1024 * 1024
+FOUR_GB_LIMIT = 3990 * 1024 * 1024
 MAX_FILE_SIZE = 4000 * 1024 * 1024
 BIG_FILE_THRESHOLD = 10 * 1024 * 1024
 SESSION_DIR = "/content/telegram_sessions"
@@ -419,40 +428,234 @@ async def download_with_retry(client, message, file_name, chat_id=None, msg_id=N
             await asyncio.sleep(wait_time)
     raise Exception(f"Download failed after {max_retries} attempts. Last error: {last_error}")
 
+_user_app_lock = asyncio.Lock()
+
+async def ensure_user_app_ready(force_reconnect=False):
+    """Ensure Premium user_app is connected and verify live is_premium status.
+    Returns (client_or_none, is_premium_bool, status_message)."""
+    global user_app, upload_client, user_app_is_premium, user_app_status
+
+    if not _saved_premium_session:
+        user_app_is_premium = False
+        user_app_status = "PREMIUM_SESSION not set"
+        return None, False, user_app_status
+
+    async with _user_app_lock:
+        for attempt in range(2):
+            need_recreate = force_reconnect or (attempt > 0) or (user_app is None) or (not getattr(user_app, "is_connected", False))
+            try:
+                if need_recreate:
+                    if user_app is not None:
+                        with contextlib.suppress(Exception):
+                            await user_app.stop()
+                    user_app = Client(
+                        "colab_user",
+                        api_id=_saved_api_id,
+                        api_hash=_saved_api_hash,
+                        session_string=_saved_premium_session,
+                        in_memory=True,
+                        no_updates=True
+                    )
+                    await user_app.start()
+
+                me = await user_app.get_me()
+                user_app.me = me
+                is_prem = bool(getattr(me, "is_premium", False))
+                user_app_is_premium = is_prem
+                me_name = f"{getattr(me, 'first_name', '')} (@{me.username})" if getattr(me, "username", None) else f"{getattr(me, 'first_name', 'User')} (ID:{me.id})"
+
+                if is_prem:
+                    upload_client = user_app
+                    user_app_status = f"Active Premium: {me_name}"
+                else:
+                    upload_client = app
+                    user_app_status = f"Account {me_name} does NOT have Telegram Premium (is_premium=False)"
+                return user_app, is_prem, user_app_status
+            except Exception as pe:
+                err_str = str(pe)
+                if attempt == 0 and not need_recreate:
+                    logger.warning(f"Premium user_app connection stale ({err_str}), reconnecting...")
+                    continue
+                user_app_is_premium = False
+                upload_client = app
+                user_app_status = f"Session error: {err_str}"
+                logger.warning(f"⚠️ Premium User Session unavailable: {err_str}")
+                return None, False, user_app_status
+
+    return None, False, user_app_status
+
+
+async def split_large_file(f_path, max_part_mb=1900, task_id=None):
+    """Split a >2GB (or >4GB) file into uploadable parts.
+    Uses lossless mkvmerge for MKV, ffmpeg copy-segment for MP4/MOV/TS, and binary chunks as fallback.
+    Returns (list_of_part_paths, split_dir, is_playable_video)."""
+    f_name = os.path.basename(f_path)
+    stem, ext = os.path.splitext(f_name)
+    ext_low = ext.lower()
+    f_size = os.path.getsize(f_path)
+    max_bytes = max_part_mb * 1024 * 1024
+    hard_cap_bytes = (max_part_mb + 90) * 1024 * 1024
+
+    split_dir = os.path.join(os.path.dirname(f_path), f"split_{int(time.time())}_{random.randint(100, 999)}")
+    os.makedirs(split_dir, exist_ok=True)
+
+    if task_id and task_id in ACTIVE_TASKS:
+        ACTIVE_TASKS[task_id].update({
+            "status": f"✂️ Splitting into <{max_part_mb}MB Parts",
+            "filename": f_name,
+            "current": 0,
+            "total": f_size,
+            "is_time": False
+        })
+
+    # 1. Lossless MKVToolNix split (exact byte size, preserves all subs/audio/fonts/chapters)
+    if ext_low in (".mkv", ".webm") and shutil.which("mkvmerge"):
+        try:
+            out_base = os.path.join(split_dir, f"{stem}{ext}")
+            cmd = ["mkvmerge", "--split", f"size:{max_part_mb}M", "-o", out_base, f_path]
+            logger.info(f"Splitting MKV with mkvmerge: {' '.join(cmd)}")
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            _, stderr = await proc.communicate()
+            parts = sorted(
+                os.path.join(split_dir, fn)
+                for fn in os.listdir(split_dir)
+                if fn.lower().endswith(ext_low) and os.path.getsize(os.path.join(split_dir, fn)) > 0
+            )
+            if len(parts) >= 2 and all(os.path.getsize(p) <= hard_cap_bytes for p in parts):
+                renamed = []
+                for idx, p in enumerate(parts, 1):
+                    nice_path = os.path.join(split_dir, f"{stem} [Part {idx}]{ext}")
+                    os.replace(p, nice_path)
+                    renamed.append(nice_path)
+                logger.info(f"✅ mkvmerge split into {len(renamed)} playable parts")
+                return renamed, split_dir, True
+            else:
+                logger.warning(f"mkvmerge split unusable (parts={len(parts)}, err={stderr.decode(errors='ignore')[:200]})")
+        except Exception as me:
+            logger.warning(f"mkvmerge split failed: {me}")
+        for fn in os.listdir(split_dir):
+            with contextlib.suppress(Exception): os.remove(os.path.join(split_dir, fn))
+
+    # 2. Lossless FFmpeg segment split for MP4/MOV/TS/AVI
+    if ext_low in (".mp4", ".mov", ".m4v", ".ts", ".avi") and shutil.which("ffmpeg"):
+        try:
+            dur, _, _ = await get_video_meta(f_path)
+            if dur and dur > 10:
+                seg_time = max(30, int(dur * (max_bytes / max(f_size, 1)) * 0.88))
+                out_pattern = os.path.join(split_dir, f"{stem} [Part %d]{ext}")
+                cmd = [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", f_path, "-c", "copy", "-map", "0",
+                    "-f", "segment", "-segment_time", str(seg_time),
+                    "-segment_start_number", "1", "-reset_timestamps", "1",
+                    out_pattern
+                ]
+                logger.info(f"Splitting video with ffmpeg segment_time={seg_time}s")
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                )
+                await proc.communicate()
+                parts = sorted(
+                    os.path.join(split_dir, fn)
+                    for fn in os.listdir(split_dir)
+                    if fn.lower().endswith(ext_low) and os.path.getsize(os.path.join(split_dir, fn)) > 0
+                )
+                if len(parts) >= 2 and all(os.path.getsize(p) <= hard_cap_bytes for p in parts):
+                    logger.info(f"✅ ffmpeg split into {len(parts)} playable parts")
+                    return parts, split_dir, True
+        except Exception as fe:
+            logger.warning(f"ffmpeg split failed: {fe}")
+        for fn in os.listdir(split_dir):
+            with contextlib.suppress(Exception): os.remove(os.path.join(split_dir, fn))
+
+    # 3. Guaranteed binary chunk split fallback (.part01, .part02, ...)
+    def _binary_split():
+        out_parts = []
+        buf_size = 8 * 1024 * 1024
+        part_num = 1
+        with open(f_path, "rb") as src:
+            while True:
+                part_path = os.path.join(split_dir, f"{f_name}.part{part_num:02d}")
+                written = 0
+                with open(part_path, "wb") as dst:
+                    while written < max_bytes:
+                        chunk = src.read(min(buf_size, max_bytes - written))
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        written += len(chunk)
+                if written == 0:
+                    with contextlib.suppress(Exception): os.remove(part_path)
+                    break
+                out_parts.append(part_path)
+                part_num += 1
+        return out_parts
+
+    parts = await asyncio.to_thread(_binary_split)
+    logger.info(f"✅ Binary split into {len(parts)} parts")
+    return parts, split_dir, False
+
+
 async def upload_with_retry(client, chat_id, f_path, f_name, thumb, progress=None, max_retries=UPLOAD_MAX_RETRIES, as_video=False, width=1280, height=720, duration=0):
     """Upload a file to Telegram with retry logic. Can upload as Streamable Video or Document.
-    Supports up to 4GB files via Premium user session and avoids sending duplicate/unwanted messages to Saved Messages."""
+    Supports up to 4GB files via Premium user session with auto-reconnect and safe channel delivery."""
     global user_app, upload_client, app
     last_error = None
 
     file_size = os.path.getsize(f_path) if os.path.exists(f_path) else 0
-    is_large = file_size > (2000 * 1024 * 1024)
+    is_large = file_size > TWO_GB_LIMIT
 
-    # Use user_app (Premium session) for >2GB files, or bot client for standard <=2GB files
-    uploader = user_app if (is_large and user_app and user_app.is_connected) else (app or client)
+    uploader = app or client
+    if is_large:
+        u_client, u_is_prem, u_reason = await ensure_user_app_ready()
+        if u_client and u_is_prem:
+            uploader = u_client
+        else:
+            raise ValueError(f"Can't upload files bigger than 2000 MiB ({u_reason})")
+
+    uploader_tag = "PREMIUM_USER" if (user_app is not None and uploader == user_app) else "BOT"
 
     # Identify user_app's own ID to detect if sending to chat_id would land in Saved Messages
     user_app_id = None
-    if user_app and user_app.is_connected:
+    if uploader == user_app:
         try:
             user_app_id = getattr(user_app, "me", None) and user_app.me.id
             if not user_app_id:
                 me_obj = await user_app.get_me()
+                user_app.me = me_obj
                 user_app_id = me_obj.id
         except Exception:
             pass
 
-    # When uploading via user_app, if chat_id is the user_app's own ID (which routes to "Saved Messages"),
-    # upload to TARGET_CHANNEL directly to prevent cluttering Saved Messages, then deliver to the user chat via bot.
+    # When uploading >2GB via user_app, route through TARGET_CHANNEL first (unless chat_id IS TARGET_CHANNEL)
+    # This avoids Saved Messages clutter AND avoids PeerIdInvalid when user_app hasn't chatted with chat_id.
     upload_target = chat_id
     needs_channel_redirect = False
-    if uploader == user_app and user_app_id and str(chat_id) in [str(user_app_id), "me", "self"]:
-        upload_target = TARGET_CHANNEL
-        needs_channel_redirect = True
+    if uploader == user_app and str(chat_id).lower() != TARGET_CHANNEL.lower():
+        try:
+            await uploader.get_chat(TARGET_CHANNEL)
+            upload_target = TARGET_CHANNEL
+            needs_channel_redirect = True
+        except Exception as ch_err:
+            logger.warning(f"user_app could not resolve {TARGET_CHANNEL} ({ch_err}); checking direct chat_id")
+            if user_app_id and str(chat_id) in [str(user_app_id), "me", "self"]:
+                upload_target = TARGET_CHANNEL
+                needs_channel_redirect = True
 
     for attempt in range(1, max_retries + 1):
         try:
-            logger.info(f"Upload attempt {attempt}/{max_retries} for {f_name} (as_video={as_video}, target={upload_target}, is_large={is_large})")
+            if uploader == user_app and not getattr(user_app, "is_connected", False):
+                u_client, u_is_prem, u_reason = await ensure_user_app_ready(force_reconnect=True)
+                if not (u_client and u_is_prem):
+                    raise ValueError(f"Premium user_app reconnect failed: {u_reason}")
+                uploader = u_client
+
+            logger.info(
+                f"Upload attempt {attempt}/{max_retries} for {f_name} "
+                f"(via={uploader_tag}, size={format_bytes(file_size)}, as_video={as_video}, target={upload_target}, is_large={is_large})"
+            )
             if as_video:
                 try:
                     msg = await uploader.send_video(
@@ -467,6 +670,8 @@ async def upload_with_retry(client, chat_id, f_path, f_name, thumb, progress=Non
                         progress=progress
                     )
                 except Exception as vid_err:
+                    if "bigger than" in str(vid_err).lower():
+                        raise
                     logger.warning(f"send_video failed ({vid_err}), falling back to send_document")
                     msg = await uploader.send_document(
                         chat_id=upload_target,
@@ -486,9 +691,9 @@ async def upload_with_retry(client, chat_id, f_path, f_name, thumb, progress=Non
                     progress=progress
                 )
 
-            logger.info(f"Upload successful: {f_name}")
+            logger.info(f"Upload successful ({uploader_tag}): {f_name}")
 
-            # If we redirected 4GB upload to TARGET_CHANNEL to prevent sending to Saved Messages:
+            # If we routed 4GB upload through TARGET_CHANNEL, deliver to the user chat via bot:
             if needs_channel_redirect and msg:
                 bot_client = app or client
                 delivered_msg = None
@@ -529,7 +734,17 @@ async def upload_with_retry(client, chat_id, f_path, f_name, thumb, progress=Non
             await asyncio.sleep(wait)
         except Exception as e:
             last_error = e
-            logger.warning(f"Upload attempt {attempt}/{max_retries} failed: {e}")
+            err_low = str(e).lower()
+            logger.warning(f"Upload attempt {attempt}/{max_retries} failed ({uploader_tag}): {e}")
+            # If TARGET_CHANNEL write failed for user_app, fall back to direct chat_id on next attempt
+            if needs_channel_redirect and any(k in err_low for k in ("chat_write_forbidden", "channel_private", "chat_admin_required", "peer_id_invalid")):
+                logger.warning(f"user_app cannot post to {TARGET_CHANNEL}, falling back to direct chat_id={chat_id}")
+                upload_target = chat_id
+                needs_channel_redirect = False
+                continue
+            # Non-retryable size limit error: don't waste 5 retries
+            if "bigger than" in err_low:
+                break
             if attempt == max_retries:
                 break
             wait_time = min(2 ** attempt * 3, 60)
@@ -1973,89 +2188,128 @@ async def process_media_file(client, chat_id, filepath, action, custom_renames, 
     is_hardsub = (action in ["hardsub", "hardsubhevc", "hsuball", "hsuballhevc"])
     for f_path in files_to_upload:
         if cancel_flags.get(task_id): break
-        f_name = os.path.basename(f_path)
-        f_size = os.path.getsize(f_path)
-        
-        start_time = time.time()
-        status_label = "📤 Uploading Video (Streamable)" if is_hardsub else "📤 Uploading Document"
-        if task_id in ACTIVE_TASKS:
-            ACTIVE_TASKS[task_id].update({
-                "status": status_label,
-                "filename": f_name,
-                "current": 0,
-                "total": f_size,
-                "is_time": False,
-                "start_time": start_time,
-                "speed": 0,
-                "eta": 0
-            })
-            
-        async def upload_progress(current, total):
-            if cancel_flags.get(task_id):
-                raise asyncio.CancelledError("Upload cancelled")
-            now = time.time()
-            elapsed = max(now - start_time, 0.001)
-            speed = current / elapsed
-            eta = max(total - current, 0) / speed if speed > 0 else 0
-            if task_id in ACTIVE_TASKS:
-                ACTIVE_TASKS[task_id].update({
-                    "current": current,
-                    "total": total,
-                    "speed": speed,
-                    "eta": eta
-                })
+        orig_name = os.path.basename(f_path)
+        orig_size = os.path.getsize(f_path)
 
-        try:
-            cur_thumb = thumb_path or (CUSTOM_THUMB_PATH if os.path.exists(CUSTOM_THUMB_PATH) else None)
-            if is_hardsub:
-                duration_v, w_v, h_v = await get_video_meta(f_path)
-                if not cur_thumb:
-                    cur_thumb = await get_thumbnail(f_path)
-                msg = await upload_with_retry(
-                    client, chat_id, f_path, f_name, cur_thumb,
-                    progress=upload_progress,
-                    as_video=True,
-                    width=w_v,
-                    height=h_v,
-                    duration=duration_v
-                )
+        # Decide whether file can be uploaded directly (<=2GB via Bot, <=4GB via Premium) or must be split
+        upload_items = [(f_path, is_hardsub)]
+        temp_split_dir = None
+        if orig_size > TWO_GB_LIMIT:
+            u_client, u_is_prem, u_reason = await ensure_user_app_ready()
+            can_upload_4gb = bool(u_client and u_is_prem)
+            if can_upload_4gb and orig_size <= FOUR_GB_LIMIT:
+                logger.info(f"✅ Using Premium User Session for 4GB upload: {orig_name} ({format_bytes(orig_size)})")
             else:
-                msg = await upload_with_retry(
-                    client, chat_id, f_path, f_name, cur_thumb,
-                    progress=upload_progress,
-                    as_video=False
+                split_mb = 3800 if can_upload_4gb else 1900
+                reason_line = (
+                    f"File is <b>{format_bytes(orig_size)}</b> (&gt;4GB Telegram max)."
+                    if can_upload_4gb else
+                    f"4GB Premium session unavailable (<code>{safe_html(u_reason)}</code>)."
                 )
-            
-            # Automatically copy to Database Channel (if not already uploaded there)
-            if str(chat_id).lower() != TARGET_CHANNEL.lower() and msg and not getattr(msg, "_already_in_target_channel", False):
-                try:
-                    await msg.copy(
-                        chat_id=TARGET_CHANNEL,
-                        caption=f"<code>{f_name}</code>",
+                with contextlib.suppress(Exception):
+                    await client.send_message(
+                        chat_id,
+                        f"✂️ <b>Auto-Splitting Large File:</b> <code>{safe_html(orig_name)}</code> ({format_bytes(orig_size)})\n"
+                        f"ℹ️ {reason_line}\n"
+                        f"📦 Splitting into &lt;{split_mb}MB parts for upload...",
                         parse_mode=enums.ParseMode.HTML
                     )
-                except Exception as e:
-                    logger.error(f"Error copying to channel {TARGET_CHANNEL}: {e}")
-                    if "CHAT_WRITE_FORBIDDEN" in str(e) or "CHANNEL_PRIVATE" in str(e):
-                        with contextlib.suppress(Exception):
-                            await client.send_message(
-                                chat_id,
-                                f"⚠️ <b>Database Warning:</b> Bot cannot post to <code>{TARGET_CHANNEL}</code>.\n"
-                                f"Please add the bot as an <b>Admin with 'Post Messages' permission</b> to the channel!",
+                parts, temp_split_dir, playable = await split_large_file(f_path, max_part_mb=split_mb, task_id=task_id)
+                upload_items = [(p, bool(is_hardsub and playable)) for p in parts]
+
+        try:
+            for item_path, item_as_video in upload_items:
+                if cancel_flags.get(task_id): break
+                f_name = os.path.basename(item_path)
+                f_size = os.path.getsize(item_path)
+
+                start_time = time.time()
+                status_label = "📤 Uploading Video (Streamable)" if item_as_video else "📤 Uploading Document"
+                if f_size > TWO_GB_LIMIT:
+                    status_label += " [4GB Premium]"
+                if task_id in ACTIVE_TASKS:
+                    ACTIVE_TASKS[task_id].update({
+                        "status": status_label,
+                        "filename": f_name,
+                        "current": 0,
+                        "total": f_size,
+                        "is_time": False,
+                        "start_time": start_time,
+                        "speed": 0,
+                        "eta": 0
+                    })
+
+                async def upload_progress(current, total, _start=start_time):
+                    if cancel_flags.get(task_id):
+                        raise asyncio.CancelledError("Upload cancelled")
+                    now = time.time()
+                    elapsed = max(now - _start, 0.001)
+                    speed = current / elapsed
+                    eta = max(total - current, 0) / speed if speed > 0 else 0
+                    if task_id in ACTIVE_TASKS:
+                        ACTIVE_TASKS[task_id].update({
+                            "current": current,
+                            "total": total,
+                            "speed": speed,
+                            "eta": eta
+                        })
+
+                try:
+                    cur_thumb = thumb_path or (CUSTOM_THUMB_PATH if os.path.exists(CUSTOM_THUMB_PATH) else None)
+                    if item_as_video:
+                        duration_v, w_v, h_v = await get_video_meta(item_path)
+                        if not cur_thumb:
+                            cur_thumb = await get_thumbnail(item_path)
+                        msg = await upload_with_retry(
+                            client, chat_id, item_path, f_name, cur_thumb,
+                            progress=upload_progress,
+                            as_video=True,
+                            width=w_v,
+                            height=h_v,
+                            duration=duration_v
+                        )
+                    else:
+                        msg = await upload_with_retry(
+                            client, chat_id, item_path, f_name, cur_thumb,
+                            progress=upload_progress,
+                            as_video=False
+                        )
+
+                    # Automatically copy to Database Channel (if not already uploaded there)
+                    if str(chat_id).lower() != TARGET_CHANNEL.lower() and msg and not getattr(msg, "_already_in_target_channel", False):
+                        try:
+                            await msg.copy(
+                                chat_id=TARGET_CHANNEL,
+                                caption=f"<code>{f_name}</code>",
                                 parse_mode=enums.ParseMode.HTML
                             )
+                        except Exception as e:
+                            logger.error(f"Error copying to channel {TARGET_CHANNEL}: {e}")
+                            if "CHAT_WRITE_FORBIDDEN" in str(e) or "CHANNEL_PRIVATE" in str(e):
+                                with contextlib.suppress(Exception):
+                                    await client.send_message(
+                                        chat_id,
+                                        f"⚠️ <b>Database Warning:</b> Bot cannot post to <code>{TARGET_CHANNEL}</code>.\n"
+                                        f"Please add the bot as an <b>Admin with 'Post Messages' permission</b> to the channel!",
+                                        parse_mode=enums.ParseMode.HTML
+                                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error(f"Upload error for {f_name}: {e}")
+                    with contextlib.suppress(Exception):
+                        await client.send_message(
+                            chat_id,
+                            f"❌ <b>Upload Failed:</b> <code>{safe_html(f_name)}</code>\n"
+                            f"Error: <code>{safe_html(str(e)[:200])}</code>\n"
+                            f"🔄 Try sending the file again.",
+                            parse_mode=enums.ParseMode.HTML
+                        )
         except asyncio.CancelledError:
             pass
-        except Exception as e:
-            logger.error(f"Upload error for {f_name}: {e}")
-            with contextlib.suppress(Exception):
-                await client.send_message(
-                    chat_id,
-                    f"❌ <b>Upload Failed:</b> <code>{safe_html(f_name)}</code>\n"
-                    f"Error: <code>{safe_html(str(e)[:200])}</code>\n"
-                    f"🔄 Try sending the file again.",
-                    parse_mode=enums.ParseMode.HTML
-                )
+        finally:
+            if temp_split_dir and os.path.exists(temp_split_dir):
+                shutil.rmtree(temp_split_dir, ignore_errors=True)
 
 # --- EXECUTE TASK WORKER WITH SEMAPHORE ---
 async def execute_task_worker(client, chat_id, task_id, action, media_msg=None, is_telegram_file=False, sub_path=None, audio_path=None, custom_renames=None, thumb_path=None):
@@ -2652,8 +2906,14 @@ async def cancel_cmd(client, message):
 
 # --- START COMMAND ---
 async def start_cmd(client, message):
+    prem_line = (
+        f"• 4GB Upload: ✅ <b>Enabled</b> (<code>{safe_html(user_app_status)}</code>)\n"
+        if user_app_is_premium else
+        f"• 4GB Upload: ⚠️ <b>Auto-Split Mode</b> (<code>{safe_html(user_app_status)}</code>)\n"
+    )
     await message.reply(
         "⚡ <b>Colab Worker 4.0 is Online & Ready!</b>\n\n"
+        f"{prem_line}"
         "• සිංහල Fonts (Noto Sans Sinhala / Abhaya Libre) & පිල්ලම් නිවැරදි කර ඇත.\n"
         "• 4K සහ HEVC 10-bit Hard Subtitle සහාය දක්වයි.\n"
         "• Use <code>/leech &lt;magnet_link&gt;</code> to download torrents.\n"
@@ -2709,6 +2969,7 @@ def load_credentials():
 
 async def main():
     global app, user_app, upload_client, aria2_api
+    global _saved_api_id, _saved_api_hash, _saved_premium_session
 
     print("\n" + "=" * 65, flush=True)
     print("🚀 COLAB WORKER v4.0 [Direct Colab Mode — No Railway] 🚀", flush=True)
@@ -2719,6 +2980,10 @@ async def main():
     except Exception as ce:
         logger.error(f"❌ Credential error: {ce}")
         return
+
+    _saved_api_id = api_id
+    _saved_api_hash = api_hash
+    _saved_premium_session = premium_session
 
     aria2_api = aria2p.API(aria2p.Client(host="http://localhost", port=6800, secret=""))
     subprocess.Popen(["aria2c", "--enable-rpc=true", "--rpc-listen-all=false", "--rpc-listen-port=6800", "--daemon=true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -2731,16 +2996,14 @@ async def main():
     try:
         app = Client("colab_worker", api_id=api_id, api_hash=api_hash, bot_token=bot_token, in_memory=True)
         if premium_session:
-            try:
-                user_app = Client("colab_user", api_id=api_id, api_hash=api_hash, session_string=premium_session, in_memory=True, no_updates=True)
-                await user_app.start()
-                upload_client = user_app
-                logger.info("✅ Premium User Session started successfully (4GB Uploads Enabled)!")
-            except Exception as pe:
-                logger.warning(f"Could not start Premium User Session: {pe}")
-                upload_client = app
+            u_client, is_prem, u_status = await ensure_user_app_ready()
+            if u_client and is_prem:
+                logger.info(f"✅ 4GB Uploads ENABLED — {u_status}")
+            else:
+                logger.warning(f"⚠️ 4GB Premium Upload DISABLED — {u_status} (Auto-Split <2GB fallback active)")
         else:
             upload_client = app
+            logger.info("ℹ️ PREMIUM_SESSION not set — Bot 2GB limit active (Auto-Split <2GB fallback enabled)")
 
         # Register Handlers: reply_handler must be FIRST so it captures wizard responses!
         app.add_handler(MessageHandler(reply_handler, filters.reply))
